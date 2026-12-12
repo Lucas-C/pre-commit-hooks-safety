@@ -62,6 +62,9 @@ def main(argv=None):  # pylint: disable=inconsistent-return-statements
             )
             for line in lines
         )
+
+        uv_lock_filepath = pyproject_toml_filepath.with_name("uv.lock")
+
         if poetry_project:
             with convert_poetry_to_requirements(
                 pyproject_toml_filepath, groups=parsed_args.groups
@@ -72,9 +75,21 @@ def main(argv=None):  # pylint: disable=inconsistent-return-statements
                     parsed_args.report_arg,
                     args_rest,
                 )
+
+        if uv_lock_filepath.is_file():
+            with convert_uv_to_requirements(
+                pyproject_toml_filepath, groups=parsed_args.groups
+            ) as tmp_requirements:
+                return call_safety_check(
+                    [tmp_requirements.name],
+                    parsed_args.ignore,
+                    parsed_args.report_arg,
+                    args_rest,
+                )
+
         parser.error(
-            "Unsupported build tool: this pre-commit hook currently only handles pyproject.toml with Poetry"
-            " ([tool.poetry] must be present in pyproject.toml)"
+            "Unsupported build tool: this pre-commit hook currently only handles "
+            "pyproject.toml with Poetry or uv (uv.lock must be present)"
         )
     else:
         parser.error(
@@ -140,6 +155,41 @@ def convert_poetry_to_requirements(
             yield ntf
     finally:  # Manually deleting temporary file:
         os.remove(ntf.name)
+
+
+@contextmanager
+def convert_uv_to_requirements(pyproject_toml_filepath, groups):
+    uv_cmd_path = which("uv")
+    if not uv_cmd_path:
+        raise RuntimeError("uv is required to scan projects using uv.lock")
+    ntf = None
+
+    try:
+        ntf = NamedTemporaryFile(delete=False)
+        with ntf:
+            with chdir(pyproject_toml_filepath.parent):
+                cmd = [
+                    uv_cmd_path,
+                    "export",
+                    "--format",
+                    "requirements.txt",
+                    "--output-file",
+                    ntf.name,
+                    "--no-emit-project",
+                    "--frozen",
+                    "--no-default-groups",
+                ]
+
+                for group in groups:
+                    cmd.extend(["--group", group])
+
+                check_call(cmd)
+
+            yield ntf
+
+    finally:
+        if ntf is not None:
+            os.remove(ntf.name)
 
 
 @contextmanager
