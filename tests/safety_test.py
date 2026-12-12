@@ -1,7 +1,10 @@
 # pylint: disable=invalid-name,line-too-long
+import os
+
 import pytest
 from safety.constants import EXIT_CODE_VULNERABILITIES_FOUND
 
+from pre_commit_hooks import safety_check
 from pre_commit_hooks.safety_check import main as safety
 
 
@@ -393,3 +396,133 @@ authors = ["Lucas Cimon"]
 """
         )
     assert safety([str(pyproject_file)]) == 0
+
+
+def test_convert_uv_to_requirements(tmp_path, monkeypatch):
+    pyproject_file = tmp_path / "pyproject.toml"
+    pyproject_file.write_text(
+        '[project]\nname = "test-project"\n',
+        encoding="utf-8",
+    )
+
+    captured_command = []
+
+    def fake_check_call(command):
+        captured_command.extend(command)
+        output_index = command.index("--output-file") + 1
+
+        with open(command[output_index], "w", encoding="utf-8") as file:
+            file.write("requests==2.34.2\n")
+
+    monkeypatch.setattr(safety_check, "which", lambda _: "/usr/bin/uv")
+    monkeypatch.setattr(safety_check, "check_call", fake_check_call)
+
+    with safety_check.convert_uv_to_requirements(
+        pyproject_file, groups=["dev", "test"]
+    ) as requirements_file:
+        temporary_file_path = requirements_file.name
+
+        with open(temporary_file_path, encoding="utf-8") as file:
+            assert file.read() == "requests==2.34.2\n"
+
+    assert captured_command == [
+        "/usr/bin/uv",
+        "export",
+        "--format",
+        "requirements.txt",
+        "--output-file",
+        temporary_file_path,
+        "--no-emit-project",
+        "--frozen",
+        "--no-default-groups",
+        "--group",
+        "dev",
+        "--group",
+        "test",
+    ]
+
+    assert not os.path.exists(temporary_file_path)
+
+
+def test_main_detects_uv_project(tmp_path, monkeypatch):
+    pyproject_file = tmp_path / "pyproject.toml"
+    pyproject_file.write_text(
+        '[project]\nname = "test-project"\n',
+        encoding="utf-8",
+    )
+
+    uv_lock_file = tmp_path / "uv.lock"
+    uv_lock_file.write_text("", encoding="utf-8")
+
+    captured = {}
+
+    def fake_check_call(command):
+        output_index = command.index("--output-file") + 1
+
+        with open(command[output_index], "w", encoding="utf-8") as file:
+            file.write("requests==2.34.2\n")
+
+    def fake_call_safety_check(
+        requirements_file_paths, ignore_args, report_arg, args_rest
+    ):
+        captured["files"] = requirements_file_paths
+        captured["ignore"] = ignore_args
+        captured["report"] = report_arg
+        captured["args"] = args_rest
+        return 0
+
+    monkeypatch.setattr(safety_check, "which", lambda _: "/usr/bin/uv")
+    monkeypatch.setattr(safety_check, "check_call", fake_check_call)
+    monkeypatch.setattr(
+        safety_check, "call_safety_check", fake_call_safety_check
+    )
+
+    result = safety_check.main([str(pyproject_file)])
+
+    assert result == 0
+    assert len(captured["files"]) == 1
+    assert not os.path.exists(captured["files"][0])
+
+
+def test_uv_export_failure_cleans_up(tmp_path, monkeypatch):
+    pyproject_file = tmp_path / "pyproject.toml"
+    pyproject_file.write_text(
+        '[project]\nname = "test-project"\n',
+        encoding="utf-8",
+    )
+
+    temporary_files = []
+
+    def fake_check_call(command):
+        output_index = command.index("--output-file") + 1
+        temporary_files.append(command[output_index])
+        raise RuntimeError("uv export failed")
+
+    monkeypatch.setattr(safety_check, "which", lambda _: "/usr/bin/uv")
+    monkeypatch.setattr(safety_check, "check_call", fake_check_call)
+
+    with pytest.raises(RuntimeError, match="uv export failed"):
+        with safety_check.convert_uv_to_requirements(pyproject_file, groups=[]):
+            pass
+
+    assert len(temporary_files) == 1
+    assert not os.path.exists(temporary_files[0])
+
+
+def test_uv_not_installed(tmp_path, monkeypatch):
+    pyproject_file = tmp_path / "pyproject.toml"
+    pyproject_file.write_text(
+        '[project]\nname = "test-project"\n',
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(safety_check, "which", lambda _: None)
+
+    with pytest.raises(
+        RuntimeError,
+        match="uv is required to scan projects using uv.lock",
+    ):
+        with safety_check.convert_uv_to_requirements(
+            pyproject_file, groups=[]
+        ):
+            pass
